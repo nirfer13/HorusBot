@@ -12,7 +12,9 @@ What counts as a list (`rejection_reason`):
   (everything older is last year's lists, kept as an archive) and before
   EVENT_END, by Discord's own time stamp;
 - by a person - not a bot, not a webhook - as an ordinary message;
-- with some text in it: an emoji, a link or a picture alone is not a list;
+- at least MIN_WRITTEN_CHARACTERS letters and digits long - as long as the
+  shortest list of last year's edition - so "xd", an emoji, a link or a
+  picture alone is not a list;
 - not an announcement: a message that really pings @everyone / @here or a
   role is the organiser speaking;
 - not a comment: a reply to somebody else's message is a remark about their
@@ -104,8 +106,11 @@ FIRST_SWEEP_WAIT_SECONDS = 600
 # until the next sweep (the XP transfers in discord_xp.py do the same).
 CLAIM_LOCK_TIMEOUT_MILLISECONDS = 5000
 
-# "L2" is a whole answer here; an emoji or a picture alone is not.
-MIN_WRITTEN_CHARACTERS = 2
+# The shortest message that counts, in letters and digits (emoji, mentions
+# and links aside). Taken from the 42 lists of the 2025 edition: the shortest
+# was "Tibia ❤️" (5), then "METIN2" (6), then nothing under 15; the median
+# was 74. So 5 refuses none of them and turns away "xd", "ok", "lol", "+1".
+MIN_WRITTEN_CHARACTERS = 5
 
 SUBMISSION_TYPES = (
     discord.MessageType.default,
@@ -215,7 +220,7 @@ def rejection_reason(message) -> Optional[str]:
         return "a reply to somebody's message"
 
     if written_characters(message.content) < MIN_WRITTEN_CHARACTERS:
-        return "no text"
+        return "too short"
 
     return None
 

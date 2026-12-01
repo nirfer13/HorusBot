@@ -177,7 +177,6 @@ def make_cog(pool, *, channel=None, xp_cog=None, now=NOW, cached=True, swept=Tru
 @pytest.mark.parametrize("content", [
     "Tibia ❤️",                                           # last year's shortest answers
     "METIN2",
-    "L2",
     "Mu, kevin sam w domu",
     "1. Ashes of Creation",
     "1. HoMM 3\n2. WOW\n3. Stronghold",
@@ -201,9 +200,32 @@ def test_a_message_with_text_is_a_list(content):
     "<#1448009813085655080> <t:1796166000:R>",
     "!!! ...",
     "x",
+    "xd",                                                  # a remark, not a list
+    "ok",
+    "lol",
+    "haha",
+    "+1",
+    "xd ❤️❤️❤️ <:peepocof:1062666939178160188> https://tenor.com/view/abc",   # padding does not count
+    "L2",                                                  # shorter than anything handed in last year
+    "WoW",
 ])
-def test_a_message_without_text_is_not_a_list(content):
-    assert mod.rejection_reason(message(ANNA, content)) == "no text"
+def test_a_message_that_is_too_short_is_not_a_list(content):
+    assert mod.rejection_reason(message(ANNA, content)) == "too short"
+
+
+def test_the_minimum_length_is_last_years_shortest_list():
+    """The 42 lists of the 2025 edition, in letters and digits: the shortest was
+    "Tibia ❤️" (5), then "METIN2" (6), then nothing under 15. The bar is the shortest one,
+    so no list of last year would have been refused."""
+    assert mod.MIN_WRITTEN_CHARACTERS == 5
+    assert mod.written_characters("Tibia ❤️") == 5 and mod.written_characters("METIN2") == 6
+    reason = mod.rejection_reason
+    assert reason(message(ANNA, "Tibia ❤️")) is None
+    assert reason(message(ANNA, "METIN2")) is None
+    assert reason(message(ANNA, "Tibi ❤️")) == "too short"                # one letter less
+    assert reason(message(ANNA, "1. L2")) == "too short"                   # 3
+    assert reason(message(ANNA, "1. WoW")) == "too short"                  # 4
+    assert reason(message(ANNA, "1. WoW 2. L2")) is None                   # 7
 
 
 def test_written_characters_ignores_markup_and_links():
@@ -663,7 +685,7 @@ def test_a_tick_a_moderator_took_off_stays_off():
     async def scenario(pool):
         channel = FakeChannel()
         cog = make_cog(pool, channel=channel)
-        seen = message(ANNA, "xd", channel=channel)
+        seen = message(ANNA, "nie gram w nic", channel=channel)
         assert await cog.consider(seen) == mod.GRANTED and ticked(seen)
 
         seen.reactions.clear()                                             # the organiser removes Horus's tick
@@ -827,7 +849,7 @@ def test_the_sweep_pays_what_was_posted_while_horus_was_off():
         assert channel.history_calls == [(None, mod.OPENING_MESSAGE_ID, True)]    # the whole edition, oldest first
         assert outcomes[mod.GRANTED] == 4 and outcomes[mod.ALREADY_REWARDED] == 1
         assert outcomes[mod.REJECTED + "an announcement"] == 1
-        assert outcomes[mod.REJECTED + "no text"] == 1
+        assert outcomes[mod.REJECTED + "too short"] == 1
         assert outcomes[mod.REJECTED + "not written by a person"] == 1
         assert outcomes[mod.REJECTED + "a reply to somebody's message"] == 1
         assert [m for m in channel.messages if m.reactions] == [anna_1, organiser_list, celina_list, newcomer]
