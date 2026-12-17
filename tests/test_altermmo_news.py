@@ -99,6 +99,7 @@ class FakeChannel:
         self.messages = list(messages)
         self.sent = []
         self.cards = []
+        self.files = []
         self.history_error = None
         self.send_error = None
 
@@ -114,12 +115,13 @@ class FakeChannel:
 
         return read()
 
-    async def send(self, content, embed=None, allowed_mentions=None):
+    async def send(self, content, embed=None, file=None, allowed_mentions=None):
         if self.send_error:
             raise self.send_error
         assert content.startswith("<") and content.endswith(">"), "no second preview"
         self.sent.append(content.strip("<>"))
         self.cards.append(embed)
+        self.files.append(file)
         one = message(content, embed, age_days=0)
         self.messages.append(one)
         return one
@@ -129,6 +131,7 @@ class Site:
     def __init__(self):
         self.rows = []
         self.calls = []
+        self.picture = ("image/jpeg", b"jpeg bytes")
 
     async def get(self, **params):
         self.calls.append(params)
@@ -136,6 +139,12 @@ class Site:
         older = [real(one, age_hours=24 * 20) for one in ARTICLES if one not in shown]
         rows = sorted(self.rows, key=lambda row: row["date_gmt"], reverse=True) + older
         return rows[: int(params["per_page"])]
+
+
+    async def download(self, url):
+        if isinstance(self.picture, Exception):
+            raise self.picture
+        return self.picture
 
 
 @pytest.fixture
@@ -148,6 +157,7 @@ def world(tmp_path, monkeypatch):
     def make(first_run=False):
         cog = mod.AlterMMONews(bot)
         cog._get = site.get
+        cog._download = site.download
         cog._now = lambda: NOW
         if not first_run and cog._since is None:
             cog._since = NOW - dt.timedelta(days=1)
@@ -260,7 +270,20 @@ async def test_the_card_shows_title_lead_and_picture(world):
     assert card.title == "Exodus – zwiastun"
     assert card.description == "Demo & data."
     assert card.url == "https://altermmo.pl/news-1/"
-    assert card.image.url == picture
+    # Uploaded, not linked: Discord cannot fetch anything from the site.
+    assert card.image.url == "attachment://altermmo-1.jpg"
+    (file,) = world.channel.files
+    assert file.filename == "altermmo-1.jpg"
+    assert file.fp.read() == b"jpeg bytes"
+
+
+@runs
+async def test_a_picture_that_cannot_be_had_does_not_stop_the_news(world):
+    world.site.picture = TimeoutError()
+    world.site.rows = [raw(1, "Exodus", image="https://altermmo.pl/exodus.jpg")]
+    assert await world.make().check() == 1
+    assert world.channel.files == [None]
+    assert world.channel.cards[0].image.url is None
 
 
 @pytest.mark.parametrize("media", [None, [], [{"code": "rest_post_invalid_id"}]])

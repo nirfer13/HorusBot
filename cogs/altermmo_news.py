@@ -5,9 +5,11 @@ News from altermmo.pl -> links on linki-newsy.
 Every CHECK_MINUTES the site's own API (WordPress, no key needed) is asked for the
 latest articles of the category "Aktualności". The link of every new one goes to the
 channel, oldest first, with a card (embed) Horus makes himself: title, lead, picture.
-Discord makes none from the link: the site's og: tags come after some 330 KB of styles,
-and on 2026-12-17 the first posts stayed bare links. The link is in <...>, so there
-will not be two cards should Discord start to read the page.
+Discord cannot read altermmo.pl: since the middle of November 2026 links to it get no
+preview, and a picture only linked in a card stays empty (0x0). So Horus downloads the
+picture and uploads it with the message. A news whose picture cannot be had is posted
+without one. The link is in <...>, so there will not be two cards should Discord start
+to read the site again.
 
 A news is left out when the channel already has it. The channel's last RECENT_DAYS
 are read before anything is posted, and that is what "already" means - not only
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import io
 import json
 import logging
 import os
@@ -82,6 +85,16 @@ CARD_COLOR = 0x34C6EB
 MAX_CARD_TITLE = 256
 MAX_CARD_TEXT = 4096
 
+# The types Discord shows, and the file name's ending for each.
+IMAGE_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+# Discord takes 10 MB; the site's pictures have some 0.2 MB.
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
 # The descriptions of videos are long and end with adverts and links.
 MAX_DESCRIPTION = 300
 
@@ -126,16 +139,15 @@ class Article:
     def topic(self) -> Topic:
         return Topic.of(self.title, self.lead, self.tags)
 
-    @property
-    def card(self) -> discord.Embed:
+    def card(self, picture: Optional[discord.File] = None) -> discord.Embed:
         card = discord.Embed(
             title=self.title[:MAX_CARD_TITLE],
             url=self.link,
             description=self.lead[:MAX_CARD_TEXT] or None,
             color=CARD_COLOR,
         )
-        if self.image:
-            card.set_image(url=self.image)
+        if picture is not None:
+            card.set_image(url=f"attachment://{picture.filename}")
         return card
 
 
@@ -314,6 +326,38 @@ class AlterMMONews(commands.Cog, name="altermmo_news"):
         )
         return [Article.from_api(row) for row in rows]
 
+    async def _download(self, url: str) -> Tuple[str, bytes]:
+        """The type and the content. Raises when it is not a picture Discord takes."""
+        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as response:
+                response.raise_for_status()
+                if response.content_type not in IMAGE_TYPES:
+                    raise ValueError(f"not a picture: {response.content_type}")
+                content = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    content += chunk
+                    if len(content) > MAX_IMAGE_BYTES:
+                        raise ValueError("the picture is too big")
+                return response.content_type, bytes(content)
+
+    async def _picture(self, article: Article) -> Optional[discord.File]:
+        if not article.image:
+            return None
+        try:
+            kind, content = await self._download(article.image)
+        except Exception as error:
+            logger.warning(
+                "AlterMMO news: no picture for %s: %s: %s",
+                article.link,
+                type(error).__name__,
+                error,
+            )
+            return None
+        return discord.File(
+            io.BytesIO(content), filename=f"altermmo-{article.id}.{IMAGE_TYPES[kind]}"
+        )
+
     # ---------- the check ----------
 
     async def check(self) -> int:
@@ -347,10 +391,12 @@ class AlterMMONews(commands.Cog, name="altermmo_news"):
         for article in new:
             reason = already_there(article, posted, weights)
             if reason is None:
+                picture = await self._picture(article)
                 message = await channel.send(
                     f"<{article.link}>",
-                    embed=article.card,
+                    embed=article.card(picture),
                     allowed_mentions=discord.AllowedMentions.none(),
+                    **({"file": picture} if picture is not None else {}),
                 )
                 sent += 1
                 logger.info("AlterMMO news: posted %s", article.link)
