@@ -34,15 +34,16 @@ def runs(test):
     return wrapper
 
 
-def raw(article_id, title, tags=(), lead="", *, age_hours=1.0, link=None):
+def raw(article_id, title, tags=(), lead="", *, age_hours=1.0, link=None, image=None):
     published = NOW - dt.timedelta(hours=age_hours)
+    media = {"wp:featuredmedia": [{"source_url": image}]} if image else {}
     return {
         "id": article_id,
         "date_gmt": published.strftime("%Y-%m-%dT%H:%M:%S"),
         "link": link or f"https://altermmo.pl/news-{article_id}/",
         "title": {"rendered": title},
         "excerpt": {"rendered": lead},
-        "_embedded": {"wp:term": [
+        "_embedded": {**media, "wp:term": [
             [{"taxonomy": "category", "name": "Aktualności"}],
             [{"taxonomy": "post_tag", "name": tag} for tag in tags],
         ]},
@@ -97,6 +98,7 @@ class FakeChannel:
     def __init__(self, messages=()):
         self.messages = list(messages)
         self.sent = []
+        self.cards = []
         self.history_error = None
         self.send_error = None
 
@@ -112,11 +114,13 @@ class FakeChannel:
 
         return read()
 
-    async def send(self, content, allowed_mentions=None):
+    async def send(self, content, embed=None, allowed_mentions=None):
         if self.send_error:
             raise self.send_error
-        self.sent.append(content)
-        one = message(content, age_days=0)
+        assert content.startswith("<") and content.endswith(">"), "no second preview"
+        self.sent.append(content.strip("<>"))
+        self.cards.append(embed)
+        one = message(content, embed, age_days=0)
         self.messages.append(one)
         return one
 
@@ -243,6 +247,31 @@ async def test_an_unreadable_state_file_starts_from_now(world):
     Path(mod.STATE_FILE).write_text("{broken", encoding="utf-8")
     world.site.rows = [SWTOR]
     assert await world.make(first_run=True).check() == 0
+
+
+# ---------- the card ----------
+
+@runs
+async def test_the_card_shows_title_lead_and_picture(world):
+    picture = "https://altermmo.pl/wp-content/uploads/exodus.jpg"
+    world.site.rows = [raw(1, "Exodus &#8211; zwiastun", lead="<p>Demo &amp; data.</p>", image=picture)]
+    await world.make().check()
+    (card,) = world.channel.cards
+    assert card.title == "Exodus – zwiastun"
+    assert card.description == "Demo & data."
+    assert card.url == "https://altermmo.pl/news-1/"
+    assert card.image.url == picture
+
+
+@pytest.mark.parametrize("media", [None, [], [{"code": "rest_post_invalid_id"}]])
+@runs
+async def test_an_article_without_a_picture_is_posted_too(world, media):
+    row = raw(1, "Bez obrazka")
+    if media is not None:
+        row["_embedded"]["wp:featuredmedia"] = media
+    world.site.rows = [row]
+    assert await world.make().check() == 1
+    assert world.channel.cards[0].image.url is None
 
 
 # ---------- the same link ----------

@@ -4,7 +4,10 @@ News from altermmo.pl -> links on linki-newsy.
 
 Every CHECK_MINUTES the site's own API (WordPress, no key needed) is asked for the
 latest articles of the category "Aktualności". The link of every new one goes to the
-channel, oldest first; Discord makes the preview from it.
+channel, oldest first, with a card (embed) Horus makes himself: title, lead, picture.
+Discord makes none from the link: the site's og: tags come after some 330 KB of styles,
+and on 2026-12-17 the first posts stayed bare links. The link is in <...>, so there
+will not be two cards should Discord start to read the page.
 
 A news is left out when the channel already has it. The channel's last RECENT_DAYS
 are read before anything is posted, and that is what "already" means - not only
@@ -73,6 +76,12 @@ ARTICLES = 100
 # How many are looked at to see whether there is anything new at all.
 PEEK = 30
 
+# The altermmo.pl card's colour, the one Horus uses for his other cards.
+CARD_COLOR = 0x34C6EB
+# Discord's own limits.
+MAX_CARD_TITLE = 256
+MAX_CARD_TEXT = 4096
+
 # The descriptions of videos are long and end with adverts and links.
 MAX_DESCRIPTION = 300
 
@@ -90,10 +99,14 @@ class Article:
     title: str
     lead: str
     tags: Tuple[str, ...]
+    image: Optional[str] = None
 
     @classmethod
     def from_api(cls, raw: dict) -> "Article":
-        groups = raw.get("_embedded", {}).get("wp:term", [])
+        embedded = raw.get("_embedded", {})
+        groups = embedded.get("wp:term", [])
+        # Without a picture the list is missing, or holds an error.
+        pictures = embedded.get("wp:featuredmedia") or [{}]
         return cls(
             id=int(raw["id"]),
             published=_utc(raw["date_gmt"]),
@@ -106,11 +119,24 @@ class Article:
                 for term in group
                 if term.get("taxonomy") == "post_tag"
             ),
+            image=pictures[0].get("source_url") or None,
         )
 
     @property
     def topic(self) -> Topic:
         return Topic.of(self.title, self.lead, self.tags)
+
+    @property
+    def card(self) -> discord.Embed:
+        card = discord.Embed(
+            title=self.title[:MAX_CARD_TITLE],
+            url=self.link,
+            description=self.lead[:MAX_CARD_TEXT] or None,
+            color=CARD_COLOR,
+        )
+        if self.image:
+            card.set_image(url=self.image)
+        return card
 
 
 @dataclass(frozen=True)
@@ -283,7 +309,7 @@ class AlterMMONews(commands.Cog, name="altermmo_news"):
     async def _fetch_articles(self) -> List[Article]:
         rows = await self._get(
             per_page=str(ARTICLES),
-            _embed="wp:term",
+            _embed="wp:term,wp:featuredmedia",
             _fields="id,date_gmt,link,title,excerpt,_links,_embedded",
         )
         return [Article.from_api(row) for row in rows]
@@ -322,7 +348,9 @@ class AlterMMONews(commands.Cog, name="altermmo_news"):
             reason = already_there(article, posted, weights)
             if reason is None:
                 message = await channel.send(
-                    article.link, allowed_mentions=discord.AllowedMentions.none()
+                    f"<{article.link}>",
+                    embed=article.card,
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
                 sent += 1
                 logger.info("AlterMMO news: posted %s", article.link)
