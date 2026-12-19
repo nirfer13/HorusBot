@@ -9,8 +9,10 @@ import os
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
+import asyncpg
 import discord
 from discord.ext import commands
 
@@ -21,6 +23,18 @@ CONFIG_FILE = Path("discord_xp_config.json")
 RANKING_IMAGE_FILE = Path("images/ranking.png")
 
 LEVEL_UP_CHANNEL_ID = 776379796367212594
+
+# A chat streak counts days in Warsaw time.
+WARSAW_TIMEZONE = ZoneInfo("Europe/Warsaw")
+
+# Horus's own downtime must not cost anybody a streak: a day on which Horus was
+# off for at least STREAK_EXCUSED_DOWNTIME is not counted as a missed day (nor
+# as an active one). Horus writes a heartbeat every HEARTBEAT_INTERVAL_SECONDS;
+# at start-up a silence longer than DOWNTIME_MIN_GAP since the last one is
+# written down in horus_downtime. A restart for a deploy takes about a minute.
+STREAK_EXCUSED_DOWNTIME = dt.timedelta(hours=1)
+HEARTBEAT_INTERVAL_SECONDS = 60
+DOWNTIME_MIN_GAP = dt.timedelta(minutes=5)
 
 # Largest value of a PostgreSQL BIGINT (Discord ids, XP amounts).
 MAX_BIGINT = 2 ** 63 - 1
@@ -121,6 +135,60 @@ DEFAULT_CONFIG = {
 }
 
 
+def excused_days(
+    downtimes: Iterable[Tuple[dt.datetime, dt.datetime]],
+    first: dt.date,
+    last: dt.date,
+) -> Set[dt.date]:
+    """
+    The days from first to last (both included, Warsaw time) on which Horus
+    was off for at least STREAK_EXCUSED_DOWNTIME, all its downtimes added up.
+    """
+    downtimes = list(downtimes)
+    days: Set[dt.date] = set()
+    day = first
+
+    while day <= last:
+        start = dt.datetime.combine(day, dt.time(), WARSAW_TIMEZONE)
+        end = dt.datetime.combine(
+            day + dt.timedelta(days=1), dt.time(), WARSAW_TIMEZONE
+        )
+        off = sum(
+            (
+                min(end, ended) - max(start, started)
+                for started, ended in downtimes
+                if started < end and ended > start
+            ),
+            dt.timedelta(),
+        )
+
+        if off >= STREAK_EXCUSED_DOWNTIME:
+            days.add(day)
+
+        day += dt.timedelta(days=1)
+
+    return days
+
+
+def streak_goes_on(
+    last_active: dt.date,
+    today: dt.date,
+    excused: Set[dt.date],
+) -> bool:
+    """
+    Whether a streak last kept on last_active still holds today: every day in
+    between was one on which Horus was off.
+    """
+    day = last_active + dt.timedelta(days=1)
+
+    while day < today:
+        if day not in excused:
+            return False
+        day += dt.timedelta(days=1)
+
+    return True
+
+
 class DiscordXP(commands.Cog, name="discord_xp"):
     def __init__(self, bot):
         self.bot = bot
@@ -158,6 +226,7 @@ class DiscordXP(commands.Cog, name="discord_xp"):
         self.external_xp_task: Optional[asyncio.Task] = None
         self.external_xp_lock = asyncio.Lock()
         self.voice_group_bonus_state: Dict[int, int] = {}
+        self.heartbeat_task: Optional[asyncio.Task] = None
 
     def _load_config(self) -> Dict[str, Any]:
         """
@@ -340,6 +409,149 @@ class DiscordXP(commands.Cog, name="discord_xp"):
         if self.config["external_xp_enabled"]:
             await self._ensure_xp_transfer_table()
 
+        await self._record_downtime()
+
+        heartbeat_task = getattr(self, "heartbeat_task", None)
+
+        if heartbeat_task is None or heartbeat_task.done():
+            self.heartbeat_task = asyncio.create_task(
+                self._heartbeat_loop()
+            )
+
+    # ---------- Horus's downtime (for chat streaks) ----------
+
+    async def _record_downtime(self) -> None:
+        """
+        Write down the time Horus was off: from the last heartbeat until now.
+
+        Never raises: without it a downtime would break streaks, as before.
+        """
+        try:
+            async with self.bot.pg_con.acquire() as connection:
+                async with connection.transaction():
+                    await connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS horus_heartbeat (
+                            singleton BOOLEAN PRIMARY KEY
+                                DEFAULT TRUE CHECK (singleton),
+                            last_seen TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
+                    await connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS horus_downtime (
+                            started_at TIMESTAMPTZ PRIMARY KEY,
+                            ended_at TIMESTAMPTZ NOT NULL,
+                            CHECK (ended_at > started_at)
+                        )
+                        """
+                    )
+                    last_seen = await connection.fetchval(
+                        """
+                        SELECT last_seen
+                        FROM horus_heartbeat
+                        FOR UPDATE
+                        """
+                    )
+                    now = await connection.fetchval("SELECT now()")
+
+                    if (
+                        last_seen is not None
+                        and now - last_seen > DOWNTIME_MIN_GAP
+                    ):
+                        await connection.execute(
+                            """
+                            INSERT INTO horus_downtime (
+                                started_at,
+                                ended_at
+                            )
+                            VALUES ($1, $2)
+                            ON CONFLICT (started_at) DO NOTHING
+                            """,
+                            last_seen,
+                            now,
+                        )
+                        logger.info(
+                            "Horus was off from %s to %s; those days do "
+                            "not break chat streaks.",
+                            last_seen,
+                            now,
+                        )
+
+                    await self._beat(connection)
+        except Exception:
+            logger.exception(
+                "Could not write down Horus's downtime."
+            )
+
+    @staticmethod
+    async def _beat(connection) -> None:
+        await connection.execute(
+            """
+            INSERT INTO horus_heartbeat (singleton, last_seen)
+            VALUES (TRUE, now())
+            ON CONFLICT (singleton)
+            DO UPDATE SET last_seen = EXCLUDED.last_seen
+            """
+        )
+
+    async def _heartbeat_loop(self) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+            try:
+                async with self.bot.pg_con.acquire() as connection:
+                    await self._beat(connection)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Could not write Horus's heartbeat.",
+                    exc_info=True,
+                )
+
+    @staticmethod
+    async def _excused_days(
+        connection,
+        first: dt.date,
+        last: dt.date,
+    ) -> Set[dt.date]:
+        """excused_days() with the downtimes from the database."""
+        if first > last:
+            return set()
+
+        start = dt.datetime.combine(first, dt.time(), WARSAW_TIMEZONE)
+        end = dt.datetime.combine(
+            last + dt.timedelta(days=1), dt.time(), WARSAW_TIMEZONE
+        )
+
+        try:
+            # A savepoint: a missing table must not spoil the caller's
+            # transaction (it is created at start-up, but that can fail).
+            async with connection.transaction():
+                rows = await connection.fetch(
+                    """
+                    SELECT started_at, ended_at
+                    FROM horus_downtime
+                    WHERE started_at < $2 AND ended_at > $1
+                    """,
+                    start,
+                    end,
+                )
+        except asyncpg.exceptions.UndefinedTableError:
+            return set()
+
+        return excused_days(
+            ((row["started_at"], row["ended_at"]) for row in rows),
+            first,
+            last,
+        )
+
+    @staticmethod
+    def _today() -> dt.date:
+        return dt.datetime.now(WARSAW_TIMEZONE).date()
+
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         """
@@ -411,6 +623,11 @@ class DiscordXP(commands.Cog, name="discord_xp"):
         if self.voice_xp_task is not None:
             self.voice_xp_task.cancel()
 
+        heartbeat_task = getattr(self, "heartbeat_task", None)
+
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+
         if not self.bot.is_closed():
             self.bot.loop.create_task(
                 self.flush_pending_xp()
@@ -479,6 +696,33 @@ class DiscordXP(commands.Cog, name="discord_xp"):
             self._has_xp_guild_tag(member),
         )
         return True
+
+    async def _shown_streak(
+        self,
+        chatstreak: Optional[int],
+        last_active_date: Optional[dt.date],
+    ) -> int:
+        """The streak as it stands today: 0 once a day was missed."""
+        if not chatstreak or last_active_date is None:
+            return 0
+
+        today = self._today()
+
+        if last_active_date >= today - dt.timedelta(days=1):
+            return chatstreak
+
+        async with self.bot.pg_con.acquire() as connection:
+            excused = await self._excused_days(
+                connection,
+                last_active_date + dt.timedelta(days=1),
+                today - dt.timedelta(days=1),
+            )
+
+        return (
+            chatstreak
+            if streak_goes_on(last_active_date, today, excused)
+            else 0
+        )
 
     def _apply_streak_bonus(
         self,
@@ -592,11 +836,11 @@ class DiscordXP(commands.Cog, name="discord_xp"):
         - First active day: streak becomes 1.
         - Additional messages on the same day: no change.
         - Activity on the following day: streak increases by 1.
-        - Missing at least one full day: streak resets to 1.
+        - Missing at least one full day: streak resets to 1, unless
+          Horus was off on each missed day (see STREAK_EXCUSED_DOWNTIME):
+          then the streak increases by 1 as if no day was missed.
         """
-        from zoneinfo import ZoneInfo
-        WARSAW_TIMEZONE = ZoneInfo("Europe/Warsaw")
-        today = dt.datetime.now(WARSAW_TIMEZONE).date()
+        today = self._today()
 
         cached_value = self.streak_cache.get(discord_id)
 
@@ -656,9 +900,17 @@ class DiscordXP(commands.Cog, name="discord_xp"):
                         else:
                             last_active_date = activity_row["last_active_date"]
 
-                            if last_active_date == today:
+                            if last_active_date >= today:
                                 new_streak = current_streak
-                            elif last_active_date == today - dt.timedelta(days=1):
+                            elif streak_goes_on(
+                                last_active_date,
+                                today,
+                                await self._excused_days(
+                                    connection,
+                                    last_active_date + dt.timedelta(days=1),
+                                    today - dt.timedelta(days=1),
+                                ),
+                            ):
                                 new_streak = current_streak + 1
                             else:
                                 new_streak = 1
@@ -3389,11 +3641,8 @@ class DiscordXP(commands.Cog, name="discord_xp"):
             SELECT
                 xp,
                 ranking_position,
-                CASE
-                    WHEN last_active_date >= CURRENT_DATE - 1
-                        THEN chatstreak
-                    ELSE 0
-                END AS chatstreak
+                chatstreak,
+                last_active_date
             FROM ranked_users
             WHERE chtr_id = $1
             """,
@@ -3408,7 +3657,10 @@ class DiscordXP(commands.Cog, name="discord_xp"):
             return
 
         current_xp = row["xp"]
-        chatstreak = row["chatstreak"]
+        chatstreak = await self._shown_streak(
+            row["chatstreak"],
+            row["last_active_date"],
+        )
         ranking_position = row["ranking_position"]
 
         current_rank, next_rank = (
